@@ -1,0 +1,90 @@
+# ai
+.codegraph/
+.omo/
+.workbuddy/
+implementation_plan_*.md
+CLAUDE.md
+openwiki/
+/doc/
+tests/
+
+#js
+node_modules
+
+# Windows:
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+
+# My configurations:
+__pycache__/
+*.py[cod]
+.venv/
+.pyenv/
+.pytest_cache/
+*.spec
+*使用说明*.md
+*推广介绍*.md
+*更新日志*.md
+*免责声明*.md
+
+# C extensions
+*.so
+
+# Distribution / packaging
+.pyc
+*.pyc
+.Python
+env/
+bin/
+build/
+develop-eggs/
+dist/
+eggs/
+# lib/
+# lib64/
+parts/
+sdist/
+var/
+*.egg-info/
+.installed.cfg
+*.egg
+*.eggs
+
+# Installer logs
+pip-log.txt
+pip-delete-this-directory.txt
+
+# Translations
+*.mo
+
+# Pycharm
+.idea
+
+# Eclipse
+.settings
+
+# Visual Studio cache/options directory
+.vs/
+.vscode
+
+# OSX Files
+.DS_Store
+
+# Django stuff:
+*.log
+
+# Mr Developer
+.mr.developer.cfg
+.project
+.pydevproject
+
+# Rope
+.ropeproject
+
+# Sphinx documentation
+docs/_build/
+
+# Backup files
+*~
+*.swp

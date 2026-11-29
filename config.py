@@ -8,6 +8,7 @@ ITGeeker Gold Widget - 配置管理模块
 import json
 import os
 import sys
+from math import isfinite
 
 APP_NAME = "ITGeeker Gold Widget"
 APP_VERSION = "v1.3.5.0"
@@ -63,18 +64,20 @@ DEFAULT_CONFIG = {
     "font_size": 14,
     "text_color": "#ffffff",
 
-    # 数据刷新间隔（秒）
+    # 行情品种与浮窗刷新间隔（秒）
+    "quote_market": "xau_usd",
     "refresh_interval": 60,
-
-    # 价格单位（积存金固定为 CNY）
-    "currency": "CNY",
-
-    # 数据来源：仅保留 cgb_jcj=广发积存金
-    "data_source": "cgb_jcj",
 
     # 开机自启动
     "auto_start": False,
 }
+
+
+def display_refresh_seconds(value: object) -> int:
+    """兼容旧设置中的小数间隔，浮窗最短每秒刷新一次。"""
+    if type(value) is int or (type(value) is float and isfinite(value)):
+        return round(max(1, min(value, 3600)))
+    return DEFAULT_CONFIG["refresh_interval"]
 
 
 def set_auto_start(enable: bool) -> bool:
@@ -131,32 +134,28 @@ def is_auto_start_enabled() -> bool:
 
 def load_config() -> dict:
     """加载配置，不存在则返回默认值"""
-    if not os.path.exists(CONFIG_FILE):
-        return _normalize_config(DEFAULT_CONFIG.copy())
     try:
         with open(CONFIG_FILE, "r", encoding="utf-8") as f:
             data = json.load(f)
-        # 用默认值补全缺失字段
-        cfg = DEFAULT_CONFIG.copy()
-        cfg.update(data)
-        return _normalize_config(cfg)
-    except Exception:
-        return _normalize_config(DEFAULT_CONFIG.copy())
+    except (OSError, ValueError):
+        return DEFAULT_CONFIG.copy()
 
-
-def _normalize_config(cfg: dict) -> dict:
-    """兼容旧版配置并清理已废弃字段。"""
-    legacy_source = cfg.get("data_source")
-    if legacy_source != "cgb_jcj":
-        cfg["data_source"] = DEFAULT_CONFIG["data_source"]
-    if cfg.get("currency") != "CNY":
-        cfg["currency"] = "CNY"
-    cfg.pop("fund_code", None)
+    if not isinstance(data, dict):
+        return DEFAULT_CONFIG.copy()
+    cfg = DEFAULT_CONFIG | _without_legacy_quote_settings(data)
+    cfg["refresh_interval"] = display_refresh_seconds(cfg["refresh_interval"])
     return cfg
+
+
+def _without_legacy_quote_settings(cfg: dict) -> dict:
+    """清理旧版多行情配置，保留窗口、外观与刷新等设置。"""
+    return {key: value for key, value in cfg.items() if key not in {"currency", "data_source", "fund_code"}}
 
 
 def save_config(cfg: dict) -> None:
     """保存配置到文件"""
+    data = _without_legacy_quote_settings(cfg)
+    data["refresh_interval"] = display_refresh_seconds(data.get("refresh_interval"))
     os.makedirs(CONFIG_DIR, exist_ok=True)
     with open(CONFIG_FILE, "w", encoding="utf-8") as f:
-        json.dump(cfg, f, ensure_ascii=False, indent=2)
+        json.dump(data, f, ensure_ascii=False, indent=2)

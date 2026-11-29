@@ -165,7 +165,7 @@ class GoldTrayIcon(QSystemTrayIcon):
             self._widget.activateWindow()
 
     def _do_refresh(self):
-        self._widget._fetch_price()
+        self._widget.refresh_display()
 
     def _toggle_top(self, checked: bool):
         self._cfg["always_on_top"] = checked

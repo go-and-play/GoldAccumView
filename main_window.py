@@ -7,33 +7,23 @@ ITGeeker Gold Widget - 主窗口 Widget
 
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel,
-    QSizeGrip, QApplication, QMenu
+    QSizeGrip, QApplication, QMenu, QComboBox
 )
 from PySide6.QtCore import (
-    Qt, QTimer, QThread, Signal, QPoint, QSize
+    Qt, QTimer, QPoint, QSize
 )
 from PySide6.QtGui import (
     QPainter, QColor, QFont, QCursor, QAction,
     QPainterPath, QLinearGradient
 )
 
-from config import APP_NAME, APP_VERSION, APP_EMOJI, APP_URL, APP_DEVELOPER, save_config, set_auto_start
-from gold_api import (
-    fetch_gold_price,
-    GoldPriceData,
+from config import (
+    APP_NAME, APP_VERSION, APP_EMOJI, APP_URL, APP_DEVELOPER,
+    display_refresh_seconds, save_config, set_auto_start,
 )
+from gold_api import CGB_MARKET, QUOTE_MARKETS, XAU_MARKET, GoldPriceData
+from quote_poller import QuotePoller
 import webbrowser
-
-
-# ---------------------------------------------------------------------------
-# 后台数据拉取线程
-# ---------------------------------------------------------------------------
-class FetchThread(QThread):
-    data_ready = Signal(object)  # GoldPriceData
-
-    def run(self):
-        data = fetch_gold_price()
-        self.data_ready.emit(data)
 
 
 # ---------------------------------------------------------------------------
@@ -46,13 +36,21 @@ class GoldWidget(QWidget):
         self.cfg = cfg
         self.tray = tray
         self._drag_pos = None
-        self._gold_data: GoldPriceData | None = None
-        self._fetch_thread: FetchThread | None = None
+        saved_market = cfg.get("quote_market")
+        self._market = XAU_MARKET
+        if isinstance(saved_market, str) and saved_market in QUOTE_MARKETS:
+            self._market = saved_market
+        self.cfg["quote_market"] = self._market
+        self._quote_poller = QuotePoller(self._market, self)
 
         self._setup_window()
         self._setup_ui()
-        self._setup_timer()
-        self._fetch_price()   # 启动时立即拉取一次
+        self._display_timer = QTimer(self)
+        self._display_timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self._display_timer.timeout.connect(self.refresh_display)
+        self._show_selected_market()
+        self._restart_display_timer()
+        self._quote_poller.start()
 
     # ------------------------------------------------------------------
     # 窗口基础设置
@@ -101,11 +99,17 @@ class GoldWidget(QWidget):
         layout.addLayout(title_row)
 
         # --- 价格行 ---
-        self.lbl_price = QLabel("-- --")
+        price_row = QHBoxLayout()
+        price_row.setSpacing(6)
+        self.lbl_price = QLabel("--")
+        self.lbl_unit = QLabel()
         font_size = self.cfg.get("font_size", 14)
         self._apply_label_style(self.lbl_price, size=font_size + 10, bold=True)
-        self.lbl_price.setAlignment(Qt.AlignLeft)
-        layout.addWidget(self.lbl_price)
+        self._apply_label_style(self.lbl_unit, size=11, alpha=180)
+        price_row.addWidget(self.lbl_price)
+        price_row.addWidget(self.lbl_unit)
+        price_row.addStretch()
+        layout.addLayout(price_row)
 
         # --- 涨跌行 ---
         change_row = QHBoxLayout()
@@ -118,6 +122,23 @@ class GoldWidget(QWidget):
         change_row.addWidget(self.lbl_change)
         change_row.addWidget(self.lbl_change_pct)
         change_row.addStretch()
+        self.combo_market = QComboBox()
+        self.combo_market.setAccessibleName("行情品种")
+        self.combo_market.setToolTip("切换国际金价和广发银行积存金")
+        self.combo_market.setStyleSheet("""
+            QComboBox {
+                color: #ffffff; background: #292943; padding: 2px 6px;
+                border: 1px solid #62627c; border-radius: 5px; font-size: 12px;
+            }
+            QComboBox QAbstractItemView {
+                color: #ffffff; background: #292943; selection-background-color: #515171;
+            }
+        """)
+        for market, definition in QUOTE_MARKETS.items():
+            self.combo_market.addItem(definition.label, market)
+        self.combo_market.setCurrentIndex(self.combo_market.findData(self._market))
+        self.combo_market.currentIndexChanged.connect(self._select_market)
+        change_row.addWidget(self.combo_market)
         layout.addLayout(change_row)
 
         # --- 详细行（开/高/低）---
@@ -128,6 +149,9 @@ class GoldWidget(QWidget):
         self.lbl_low = QLabel("低: --")
         for lbl in (self.lbl_open, self.lbl_high, self.lbl_low):
             self._apply_label_style(lbl, size=font_size - 1, alpha=160)
+            size_policy = lbl.sizePolicy()
+            size_policy.setRetainSizeWhenHidden(True)
+            lbl.setSizePolicy(size_policy)
             detail_row.addWidget(lbl)
         detail_row.addStretch()
         layout.addLayout(detail_row)
@@ -166,94 +190,112 @@ class GoldWidget(QWidget):
         lbl.setAttribute(Qt.WA_TranslucentBackground, True)
 
     # ------------------------------------------------------------------
-    # 定时器
+    # 行情切换与浮窗刷新
     # ------------------------------------------------------------------
-    def _setup_timer(self):
-        self._timer = QTimer(self)
-        self._timer.timeout.connect(self._fetch_price)
-        interval_sec = self.cfg.get("refresh_interval", 60)
-        self._timer.start(interval_sec * 1000)
-
-    def _restart_timer(self):
-        self._timer.stop()
-        interval_sec = self.cfg.get("refresh_interval", 60)
-        self._timer.start(interval_sec * 1000)
-
-    # ------------------------------------------------------------------
-    # 数据拉取
-    # ------------------------------------------------------------------
-    def _fetch_price(self):
-        if self._fetch_thread and self._fetch_thread.isRunning():
+    def _select_market(self, index: int):
+        market = self.combo_market.itemData(index)
+        if market not in QUOTE_MARKETS or market == self._market:
             return
-        self.lbl_source.setText("刷新中…")
-        self._fetch_thread = FetchThread()
-        self._fetch_thread.data_ready.connect(self._on_data_ready)
-        self._fetch_thread.start()
+        self._market = market
+        self.cfg["quote_market"] = market
+        self._quote_poller.select_market(market)
+        self._show_selected_market()
+        self._restart_display_timer()
+        save_config(self.cfg)
 
-    def _on_data_ready(self, data: GoldPriceData):
-        self._gold_data = data
-        self._update_ui(data)
+    def _show_selected_market(self):
+        self.lbl_unit.setText(QUOTE_MARKETS[self._market].unit)
+        for label in (self.lbl_change, self.lbl_change_pct, self.lbl_open, self.lbl_high, self.lbl_low):
+            label.setVisible(self._market == CGB_MARKET)
+        self.refresh_display()
+
+    def _restart_display_timer(self):
+        interval = display_refresh_seconds(self.cfg.get("refresh_interval"))
+        self._display_timer.start(interval * 1000)
+
+    def refresh_display(self):
+        snapshot = self._quote_poller.snapshot(self._market)
+        if snapshot.error:
+            status = "获取失败 · 缓存" if snapshot.cached else "获取失败"
+        elif snapshot.cached:
+            status = "缓存报价"
+        elif snapshot.quote is None:
+            status = "获取中…"
+        else:
+            status = ""
+        self._update_ui(snapshot.quote, status, snapshot.error)
+
+    def stop_polling(self):
+        self._display_timer.stop()
+        self._quote_poller.stop()
 
     # ------------------------------------------------------------------
     # 更新 UI 显示
     # ------------------------------------------------------------------
-    def _update_ui(self, data: GoldPriceData):
-        if data.error:
-            self.lbl_price.setText("获取失败")
-            self.lbl_change.setText(data.error)
-            self.lbl_source.setText("--")
+    def _update_ui(self, data: GoldPriceData | None, status: str = "", error: str = ""):
+        market = QUOTE_MARKETS[self._market]
+        for label, name, value in (
+            (self.lbl_open, "开", data.open_price if data is not None else None),
+            (self.lbl_high, "高", data.high if data is not None else None),
+            (self.lbl_low, "低", data.low if data is not None else None),
+        ):
+            value_text = f"{value:.2f}" if value is not None else "--"
+            label.setText(f"{name}: {value_text}")
+
+        if data is None or data.price is None:
+            self.lbl_price.setText("--")
+            self.lbl_change.setText("--")
+            self.lbl_change_pct.setText("(--%)")
+            self.lbl_time.clear()
+            self.lbl_time.setToolTip("")
+            self.lbl_source.setText(status)
+            self.lbl_source.setToolTip(f"{market.source}\n{error}" if error else market.source)
+            if self.tray:
+                self.tray.setToolTip(f"{APP_EMOJI} {APP_NAME}\n{market.label} · {status}")
             return
 
-        # 价格
-        if data.currency == "CNY":
-            price_str = f"¥ {data.price:.2f}"
-            unit_str = data.unit
-        else:
-            price_str = f"$ {data.price:.2f}"
-            unit_str = data.unit
+        price_text = f"{market.currency_symbol} {data.price:.2f}"
+        self.lbl_price.setText(price_text)
 
-        self.lbl_price.setText(f"{price_str}  {unit_str}")
-
-        # 涨跌颜色
-        up = data.is_up
-        change_color = "#ff4d4f" if up else "#52c41a"
-        arrow = "▲" if up else "▼"
-        sign = "+" if up else ""
-
-        change_val = f"{arrow} {sign}{data.change:.3f}" if data.currency == "CNY" else f"{arrow} {sign}{data.change:.2f}"
-        pct_val = f"({sign}{data.change_pct:.2f}%)"
-
-        self.lbl_change.setText(change_val)
+        direction = data.change if data.change is not None else data.change_pct
+        color = self.cfg.get("text_color", "#ffffff")
+        if direction is not None:
+            color = "#ff4d4f" if direction >= 0 else "#52c41a"
+        arrow = "▲" if direction is None or direction >= 0 else "▼"
+        change_text = f"{arrow} {data.change:+.3f}" if data.change is not None else "--"
+        pct_text = f"({data.change_pct:+.2f}%)" if data.change_pct is not None else "(--%)"
+        font_size = self.cfg.get("font_size", 14) + 2
+        self.lbl_change.setText(change_text)
         self.lbl_change.setStyleSheet(
-            f"color: {change_color}; font-size: {self.cfg.get('font_size',14)+2}px; "
-            f"font-weight: bold; background: transparent;"
+            f"color: {color}; font-size: {font_size}px; font-weight: bold; background: transparent;"
         )
-        self.lbl_change_pct.setText(pct_val)
+        self.lbl_change_pct.setText(pct_text)
         self.lbl_change_pct.setStyleSheet(
-            f"color: {change_color}; font-size: {self.cfg.get('font_size',14)+2}px; "
-            f"background: transparent;"
+            f"color: {color}; font-size: {font_size}px; background: transparent;"
         )
 
-        # 开高低
-        if data.open_price:
-            self.lbl_open.setText(f"开: {data.open_price:.2f}")
-        if data.high:
-            self.lbl_high.setText(f"高: {data.high:.2f}")
-        if data.low:
-            self.lbl_low.setText(f"低: {data.low:.2f}")
-
-        # 时间和来源
-        self.lbl_time.setText(data.timestamp.strftime("%H:%M:%S"))
-        self.lbl_source.setText(data.source)
-
-        # 更新系统托盘提示
+        fetched_at = data.timestamp.astimezone()
+        fetched_label = f"上次成功获取 {fetched_at:%Y-%m-%d %H:%M:%S}"
+        shown_at = data.quoted_at.astimezone() if data.quoted_at is not None else fetched_at
+        time_label = f"报价时间 {shown_at:%Y-%m-%d %H:%M:%S}" if data.quoted_at is not None else fetched_label
+        time_format = "%m-%d %H:%M" if status or shown_at.date() != fetched_at.date() else "%H:%M:%S"
+        self.lbl_time.setText(shown_at.strftime(time_format))
+        self.lbl_time.setToolTip(time_label)
+        self.lbl_source.setText(status or market.source)
+        source_details = [market.source, fetched_label]
+        if data.quoted_at is not None:
+            source_details.append(time_label)
+        if error:
+            source_details.append(error)
+        self.lbl_source.setToolTip("\n".join(source_details))
         if self.tray:
+            movement = f"涨跌: {change_text} {pct_text}\n" if self._market == CGB_MARKET else ""
+            tray_status = f"\n{status}" if status else ""
             self.tray.setToolTip(
                 f"{APP_EMOJI} {APP_NAME}\n"
                 f"版本: {APP_VERSION}\n"
-                f"黄金: {price_str} {unit_str}\n"
-                f"涨跌: {change_val} {pct_val}\n"
-                f"更新: {data.timestamp.strftime('%H:%M:%S')}"
+                f"{market.label}: {price_text} {market.unit}\n"
+                f"{movement}{time_label}{tray_status}"
             )
 
     # ------------------------------------------------------------------
@@ -325,7 +367,7 @@ class GoldWidget(QWidget):
         menu.setStyleSheet(self._menu_style())
 
         act_refresh = QAction("🔄 立即刷新", self)
-        act_refresh.triggered.connect(self._fetch_price)
+        act_refresh.triggered.connect(self.refresh_display)
         menu.addAction(act_refresh)
 
         menu.addSeparator()
@@ -429,13 +471,10 @@ class GoldWidget(QWidget):
         auto_start = self.cfg.get("auto_start", False)
         set_auto_start(auto_start)
 
-        # 重启定时器
-        self._restart_timer()
+        self._restart_display_timer()
         self.show()
         self.update()
-
-        # 立即刷新数据
-        self._fetch_price()
+        self.refresh_display()
 
     def _show_about(self):
         from PySide6.QtWidgets import QMessageBox

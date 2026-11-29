@@ -63,7 +63,9 @@ def main():
     # 显示主窗口
     widget.show()
 
-    sys.exit(app.exec())
+    exit_code = app.exec()
+    widget.stop_polling()
+    sys.exit(exit_code)
 
 
 if __name__ == "__main__":

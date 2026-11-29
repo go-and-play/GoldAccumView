@@ -1,17 +1,22 @@
-from gold_api import fetch_cgb_jcj_from_rijinjia, fetch_gold_price
+"""手动检查两个公开报价源是否能正常获取和解析。"""
 
-print("--- 测试广发银行积存金 ---")
+from gold_api import QUOTE_MARKETS, fetch_gold_price
 
-r0 = fetch_cgb_jcj_from_rijinjia()
-if r0:
-    print(f"广发积存金: price={r0.price} {r0.unit}  涨跌={r0.change:+} ({r0.change_pct:+}%)  src={r0.source}")
-else:
-    print("广发积存金: None")
 
-print()
-d = fetch_gold_price()
-if d.error:
-    print("广发积存金最终结果 ERROR:", d.error)
-else:
-    sign = "+" if d.change >= 0 else ""
-    print(f"广发积存金最终结果: {d.price} {d.unit}  涨跌:{sign}{d.change} ({sign}{d.change_pct}%)  来源:{d.source}")
+def main() -> int:
+    failed = False
+    for market, definition in QUOTE_MARKETS.items():
+        quote = fetch_gold_price(market)
+        if quote.error or quote.price is None:
+            print(quote.error or f"{definition.label}报价无法识别")
+            failed = True
+            continue
+
+        print(f"{definition.source}  {quote.price:.2f} {definition.unit}")
+        if quote.quoted_at is not None:
+            print(f"报价时间 {quote.quoted_at.astimezone():%Y-%m-%d %H:%M:%S %z}")
+    return int(failed)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

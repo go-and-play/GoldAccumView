@@ -6,14 +6,15 @@ ITGeeker Gold Widget - 设置对话框
 
 from PySide6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel,
-    QPushButton, QSlider, QSpinBox, QComboBox,
+    QPushButton, QSlider, QSpinBox,
     QGroupBox, QFormLayout, QColorDialog, QFrame,
     QDialogButtonBox
 )
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QPalette
 
-from config import APP_NAME, APP_EMOJI
+from config import APP_NAME, APP_EMOJI, display_refresh_seconds
+from gold_api import QUOTE_MARKETS, XAU_MARKET
 
 
 class ColorButton(QPushButton):
@@ -55,9 +56,6 @@ class SettingsDialog(QDialog):
         self.setWindowTitle(f"{APP_EMOJI} {APP_NAME} - 设置")
         self.setMinimumWidth(430)
         self.setModal(True)
-        self._source_options = [
-            ("cgb_jcj", "广发积存金（日金价）"),
-        ]
         self._build_ui()
         self._apply_dark_style()
 
@@ -112,29 +110,16 @@ class SettingsDialog(QDialog):
         form_data = QFormLayout(grp_data)
         form_data.setSpacing(10)
 
-        # 数据来源
-        self.combo_source = QComboBox()
-        for code, label in self._source_options:
-            self.combo_source.addItem(label, code)
-        current_source = self._cfg.get("data_source", "cgb_jcj")
-        source_index = self.combo_source.findData(current_source)
-        if source_index >= 0:
-            self.combo_source.setCurrentIndex(source_index)
-        form_data.addRow("数据来源:", self.combo_source)
+        market = QUOTE_MARKETS.get(self._cfg.get("quote_market", XAU_MARKET), QUOTE_MARKETS[XAU_MARKET])
+        form_data.addRow("数据来源", QLabel(market.source))
+        form_data.addRow("价格单位", QLabel(market.unit))
 
-        # 刷新间隔
+        # 此设置只控制浮窗显示。
         self.spin_refresh = QSpinBox()
-        self.spin_refresh.setRange(10, 3600)
-        self.spin_refresh.setValue(self._cfg.get("refresh_interval", 60))
+        self.spin_refresh.setRange(1, 3600)
+        self.spin_refresh.setValue(display_refresh_seconds(self._cfg.get("refresh_interval")))
         self.spin_refresh.setSuffix(" 秒")
-        form_data.addRow("刷新间隔:", self.spin_refresh)
-
-        # 价格单位
-        self.combo_currency = QComboBox()
-        self.combo_currency.addItem("CNY (人民币/克)")
-        self.combo_currency.setCurrentIndex(0)
-        self.combo_currency.setEnabled(False)
-        form_data.addRow("价格单位:", self.combo_currency)
+        form_data.addRow("浮窗刷新间隔", self.spin_refresh)
 
         layout.addWidget(grp_data)
 
@@ -221,7 +206,7 @@ class SettingsDialog(QDialog):
                 background-color: #1a1a2e;
                 color: #ffffff;
             }
-            QSpinBox, QComboBox {
+            QSpinBox {
                 background: rgba(255,255,255,0.08);
                 color: #ffffff;
                 border: 1px solid rgba(255,255,255,0.2);
@@ -234,15 +219,6 @@ class SettingsDialog(QDialog):
                 background: rgba(255,255,255,0.1);
                 border: none;
                 border-radius: 3px;
-            }
-            QComboBox::drop-down {
-                border: none;
-            }
-            QComboBox QAbstractItemView {
-                background: #1a1a2e;
-                color: #ffffff;
-                border: 1px solid rgba(255,255,255,0.2);
-                selection-background-color: rgba(255,255,255,0.15);
             }
             QSlider::groove:horizontal {
                 height: 4px;
@@ -273,8 +249,6 @@ class SettingsDialog(QDialog):
             "text_color": self.btn_text_color.get_color(),
             "font_size": self.spin_font.value(),
             "refresh_interval": self.spin_refresh.value(),
-            "currency": "CNY",
-            "data_source": self.combo_source.currentData(),
             "always_on_top": self.chk_top.isChecked(),
             "auto_start": self.chk_auto_start.isChecked(),
         }

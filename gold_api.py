@@ -1,225 +1,177 @@
-"""
-ITGeeker Gold Widget - 黄金价格数据获取模块
-
-数据源：
-  广发银行积存金（第三方日金价公开页面）
-
-开发者: 技术奇客ITGeeker.net
-版本: v1.3.5.0
-"""
+"""获取广发银行积存金和国际现货黄金报价。"""
 
 import re
 import shutil
 import subprocess
+from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Optional
+from math import isfinite
 
 import requests
 
 
-# ---------------------------------------------------------------------------
-# 数据结构
-# ---------------------------------------------------------------------------
-class GoldPriceData:
-    """黄金价格数据容器"""
-
-    def __init__(self):
-        self.price: float = 0.0
-        self.open_price: float = 0.0
-        self.change: float = 0.0
-        self.change_pct: float = 0.0
-        self.high: float = 0.0
-        self.low: float = 0.0
-        self.prev_close: float = 0.0
-        self.currency: str = "CNY"
-        self.unit: str = "元/克"
-        self.timestamp: datetime = datetime.now()
-        self.source: str = ""
-        self.error: str = ""
-
-    @property
-    def is_up(self) -> bool:
-        return self.change >= 0
+CGB_MARKET = "cgb_jcj"
+XAU_MARKET = "xau_usd"
+QUOTE_URL = "https://www.rijinjia.com/price/cgb-jcj.html"
+PRODUCT_NAME = "广发银行积存金"
+QUOTE_SOURCE = f"日金价（{PRODUCT_NAME}）"
+PRICE_UNIT = "元/克"
+GOLD_API_URL = "https://api.gold-api.com/price/XAU"
 
 
-# ---------------------------------------------------------------------------
-# 通用请求辅助
-# ---------------------------------------------------------------------------
+@dataclass(frozen=True)
+class QuoteMarket:
+    label: str
+    source: str
+    unit: str
+    currency_symbol: str
+    url: str
+    minimum_interval: int = 0
+
+
+QUOTE_MARKETS = {
+    XAU_MARKET: QuoteMarket("国际金价", "Gold API", "美元/金衡盎司", "$", GOLD_API_URL, 30),
+    CGB_MARKET: QuoteMarket("广发积存金", QUOTE_SOURCE, PRICE_UNIT, "¥", QUOTE_URL),
+}
+
+
 _HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
         "AppleWebKit/537.36 (KHTML, like Gecko) "
         "Chrome/124.0.0.0 Safari/537.36"
     ),
-    "Accept": "application/json, text/plain, */*",
+    "Accept": "text/html, */*;q=0.8",
     "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
 }
 
-
-def _get(url: str, timeout=10, extra_headers: dict = None, encoding=None) -> Optional[requests.Response]:
-    h = dict(_HEADERS)
-    if extra_headers:
-        h.update(extra_headers)
-    try:
-        resp = requests.get(url, headers=h, timeout=timeout)
-        if encoding:
-            resp.encoding = encoding
-        return resp
-    except Exception:
-        return None
+# 只在正文的实时报价区取值，避免误读页面上的其他产品或图表。
+_QUOTE_SECTION = re.compile(
+    r"<!--\s*实时报价区\s*-->(.*?)<!--\s*行情图表\s*-->", re.DOTALL
+)
+_PRODUCT_HEADING = re.compile(rf"<h1\b[^>]*>\s*{PRODUCT_NAME}\s*</h1>", re.IGNORECASE)
+_PRICE = re.compile(r"<span[^>]*\btext-4xl\b[^>]*>([^<]+)</span>", re.IGNORECASE)
+_CHANGE = re.compile(r"<span[^>]*\btext-lg\b[^>]*\bfont-semibold\b[^>]*>([^<]+)</span>", re.IGNORECASE)
+_CHANGE_PCT = re.compile(r"<span[^>]*\brounded-xl\b[^>]*>([^<]+)</span>", re.IGNORECASE)
 
 
-def _get_html_with_curl(url: str, timeout=10) -> Optional[str]:
-    """用系统 curl 拉取页面文本。"""
+@dataclass
+class GoldPriceData:
+    """黄金报价，缺失字段用 None 表示。"""
+
+    price: float | None = None
+    open_price: float | None = None
+    high: float | None = None
+    low: float | None = None
+    change: float | None = None
+    change_pct: float | None = None
+    timestamp: datetime = field(default_factory=lambda: datetime.now().astimezone())
+    error: str = ""
+    quoted_at: datetime | None = None
+
+
+def _get_html_with_curl(timeout: float) -> str | None:
     curl_exe = shutil.which("curl.exe") or shutil.which("curl")
     if not curl_exe:
         return None
 
-    command = [
-        curl_exe,
-        "-sSLf",
-        "--max-time",
-        str(timeout),
-        "-A",
-        _HEADERS["User-Agent"],
-        "-H",
-        "Accept-Language: zh-CN,zh;q=0.9,en;q=0.8",
-        url,
-    ]
+    command = [curl_exe, "-fsSL", "--max-time", str(timeout)]
+    for name, value in _HEADERS.items():
+        command.extend(("--header", f"{name}: {value}"))
+    command.append(QUOTE_URL)
     try:
-        result = subprocess.run(
-            command,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout + 3,
-            check=False,
-        )
-    except Exception:
+        result = subprocess.run(command, capture_output=True, timeout=timeout + 1, check=True)
+        return result.stdout.decode("utf-8") or None
+    except (OSError, subprocess.SubprocessError, UnicodeDecodeError):
         return None
 
-    if result.returncode != 0:
+
+def _number(match: re.Match[str] | None) -> float | None:
+    if match is None:
         return None
-    return result.stdout or None
-
-
-def _to_float(value, default: float = 0.0) -> float:
-    """接口字段可能为空字符串或 '--'，统一安全转浮点。"""
+    text = match[1].strip().removesuffix("元/克").removesuffix("%").replace(",", "")
     try:
-        return float(value)
-    except (TypeError, ValueError):
-        return default
+        value = float(text)
+    except ValueError:
+        return None
+    return value if isfinite(value) else None
 
 
-def _parse_signed_number(value, default: float = 0.0) -> float:
-    """解析网页中带正负号、百分号或逗号的价格数字。"""
-    if value is None:
-        return default
-    cleaned = str(value).strip().replace(",", "").replace("%", "").replace("元/克", "")
-    return _to_float(cleaned, default)
+def _detail(section: str, label: str) -> float | None:
+    return _number(re.search(rf"<p\b[^>]*>\s*{label}\s*</p>\s*<p\b[^>]*>([^<]+)</p>", section))
 
 
-def _extract_label_value(html: str, label: str) -> Optional[str]:
-    """从日金价详情区提取“今开/最高/昨收/最低”等标签后的数字。"""
-    pattern = re.compile(
-        r"<p[^>]*>\s*"
-        + re.escape(label)
-        + r"\s*</p>\s*<p[^>]*>\s*([+-]?\d+(?:\.\d+)?)\s*</p>",
-        re.IGNORECASE | re.DOTALL,
-    )
-    match = pattern.search(html)
-    return match.group(1) if match else None
+def _parse_quote(html: str) -> GoldPriceData | None:
+    section = _QUOTE_SECTION.search(html)
+    if section is None or not _PRODUCT_HEADING.search(section[1]):
+        return None
 
+    quote = section[1]
+    price = _number(_PRICE.search(quote))
+    if price is None or price <= 0:
+        return None
 
-# ---------------------------------------------------------------------------
-# 数据源：广发银行积存金（第三方日金价公开页面）
-# ---------------------------------------------------------------------------
-def fetch_cgb_jcj_from_rijinjia(timeout=10) -> Optional[GoldPriceData]:
-    """
-    从日金价公开页面读取广发银行积存金实时行情。
-
-    支付宝/蚂蚁财富内目前没有公开、稳定、免登录的官方行情接口；
-    因此这里使用明确标注的第三方公开页面，仅作价格显示参考。
-    """
-    try:
-        html = _get_html_with_curl(
-            "https://www.rijinjia.com/price/cgb-jcj.html",
-            timeout=timeout,
-        )
-        if html is None:
-            resp = _get("https://www.rijinjia.com/price/cgb-jcj.html", timeout=timeout)
-            if not resp or resp.status_code != 200:
-                return None
-            html = resp.text
-
-        quote_match = re.search(
-            r'<div class="text-right">(.*?)</div>\s*</div>',
-            html,
-            re.IGNORECASE | re.DOTALL,
-        )
-        quote = quote_match.group(1) if quote_match else html
-
-        price_match = re.search(
-            r'<span[^>]*text-4xl[^>]*>([^<]+)</span>',
-            quote,
-            re.IGNORECASE,
-        )
-        change_match = re.search(
-            r'<span[^>]*text-lg[^>]*font-semibold[^>]*>([^<]+)</span>',
-            quote,
-            re.IGNORECASE,
-        )
-        pct_match = re.search(r'rounded-xl">([^<]+)</span>', quote, re.IGNORECASE)
-
-        if not price_match:
-            return None
-
-        price = _parse_signed_number(price_match.group(1))
-        if price <= 0:
-            return None
-
-        change = _parse_signed_number(change_match.group(1) if change_match else None)
-        change_pct = _parse_signed_number(pct_match.group(1) if pct_match else None)
-        open_price = _parse_signed_number(_extract_label_value(html, "今开"))
-        high = _parse_signed_number(_extract_label_value(html, "最高"))
-        prev_close = _parse_signed_number(_extract_label_value(html, "昨收"))
-        low = _parse_signed_number(_extract_label_value(html, "最低"))
-
-        # 第三方页面字段不完整时，用价格与昨收/涨跌互相补齐。
-        if not prev_close and change:
-            prev_close = round(price - change, 3)
-        if not change and prev_close:
+    change = _number(_CHANGE.search(quote))
+    change_pct = _number(_CHANGE_PCT.search(quote))
+    prev_close = _detail(quote, "昨收")
+    if prev_close is None and change is not None:
+        prev_close = price - change
+    if prev_close is not None and prev_close > 0:
+        if change is None:
             change = round(price - prev_close, 3)
-        if not change_pct and prev_close:
-            change_pct = round(change / prev_close * 100, 3) if change else 0.0
+        if change_pct is None:
+            change_pct = round(change / prev_close * 100, 3)
 
-        data = GoldPriceData()
-        data.currency = "CNY"
-        data.unit = "元/克"
-        data.price = round(price, 3)
-        data.open_price = round(open_price, 3)
-        data.high = round(high, 3)
-        data.low = round(low, 3)
-        data.prev_close = round(prev_close, 3)
-        data.change = round(change, 3)
-        data.change_pct = round(change_pct, 3)
-        data.timestamp = datetime.now()
-        data.source = "日金价(广发银行积存金)"
-        return data
-    except Exception:
-        return None
+    return GoldPriceData(
+        price=price,
+        open_price=_detail(quote, "今开"),
+        high=_detail(quote, "最高"),
+        low=_detail(quote, "最低"),
+        change=change,
+        change_pct=change_pct,
+    )
 
 
-def fetch_gold_price(currency: str = "CNY", data_source: Optional[str] = "cgb_jcj") -> GoldPriceData:
-    """获取广发银行积存金价格。"""
-    result = fetch_cgb_jcj_from_rijinjia()
-    if result and not result.error:
-        return result
+def _fetch_cgb_quote(timeout: float) -> GoldPriceData:
+    html = _get_html_with_curl(timeout)
+    if html is None:
+        try:
+            response = requests.get(QUOTE_URL, headers=_HEADERS, timeout=timeout)
+            response.raise_for_status()
+            html = response.content.decode("utf-8")
+        except requests.RequestException:
+            return GoldPriceData(error="积存金行情暂不可用")
+        except UnicodeDecodeError:
+            return GoldPriceData(error="积存金报价无法识别")
 
-    err = GoldPriceData()
-    err.currency = "CNY"
-    err.unit = "元/克"
-    err.error = "积存金价格获取失败，请检查网络"
-    err.timestamp = datetime.now()
-    return err
+    return _parse_quote(html) or GoldPriceData(error="积存金报价无法识别")
+
+
+def _fetch_xau_quote(timeout: float) -> GoldPriceData:
+    try:
+        response = requests.get(GOLD_API_URL, timeout=timeout)
+        response.raise_for_status()
+    except requests.RequestException:
+        return GoldPriceData(error="国际金价暂不可用")
+
+    try:
+        payload = response.json()
+        if not isinstance(payload, dict) or payload.get("symbol") != "XAU" or payload.get("currency") != "USD":
+            raise ValueError("Unexpected market")
+        price = payload["price"]
+        quoted_at = datetime.fromisoformat(payload["updatedAt"])
+        if type(price) not in (int, float) or not isfinite(price) or price <= 0 or quoted_at.tzinfo is None:
+            raise ValueError("Invalid price or timestamp")
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return GoldPriceData(error="国际金价报价无法识别")
+
+    return GoldPriceData(price=float(price), quoted_at=quoted_at)
+
+
+def fetch_gold_price(market: str = CGB_MARKET, *, timeout: float = 10) -> GoldPriceData:
+    """按品种获取报价。"""
+    if market == XAU_MARKET:
+        return _fetch_xau_quote(timeout)
+    if market == CGB_MARKET:
+        return _fetch_cgb_quote(timeout)
+    raise ValueError(f"Unsupported quote market: {market}")
